@@ -1,0 +1,4 @@
+__pycache__/
+monitor_state.json
+snapshots/
+.DS_Store
