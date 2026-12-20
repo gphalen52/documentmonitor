@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 STATE_FILE = Path(__file__).resolve().with_name("monitor_state.json")
+SNAPSHOT_DIR = Path(__file__).resolve().with_name("snapshots")
 MAX_BYTES = 5_000_000
 
 
@@ -41,6 +42,26 @@ def load_state(state_file):
     return json.loads(state_file.read_text(encoding="utf-8"))
 
 
+def write_atomic(path, data):
+    """Write bytes to a temp file, then rename, so a crash can't leave a partial file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+def save_snapshot(source_id, content, current_hash, snapshot_dir=SNAPSHOT_DIR):
+    """Save content under snapshots/<source-hash>/<timestamp>_<content-hash>.bin"""
+    # The source ID (URL or path) isn't safe as a filename, so hash it.
+    source_key = hashlib.sha256(source_id.encode("utf-8")).hexdigest()[:16]
+    folder = snapshot_dir / source_key
+    folder.mkdir(parents=True, exist_ok=True)
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = folder / f"{stamp}_{current_hash[:12]}.bin"
+    write_atomic(path, content)
+    return path
+
+
 def check_source(source, state_file=STATE_FILE):
     """Check for a change, save the latest fingerprint, and return a status."""
     source_id = (
@@ -51,21 +72,26 @@ def check_source(source, state_file=STATE_FILE):
     content = fetch_content(source)
     current_hash = fingerprint(content)
     previous = state.get(source_id)
+    latest_snapshot = previous.get("latest_snapshot") if previous else None
 
+    # Snapshot is written BEFORE state is updated: if the write fails, the old
+    # hash stays in state and the change is detected again on the next run.
     if previous is None:
         status = "First check: baseline saved."
+        latest_snapshot = str(save_snapshot(source_id, content, current_hash))
     elif previous["sha256"] == current_hash:
         status = "No change detected."
     else:
         status = "CHANGE DETECTED!"
-        # Your challenge: save the changed content to a snapshot file here.
+        latest_snapshot = str(save_snapshot(source_id, content, current_hash))
 
     state[source_id] = {
         "sha256": current_hash,
         "last_checked": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "size_bytes": len(content),
+        "latest_snapshot": latest_snapshot,
     }
-    state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    write_atomic(state_file, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
     return status
 
 
